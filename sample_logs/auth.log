@@ -1,0 +1,12 @@
+Dec 21 10:01:05 kali sshd[1021]: Accepted password for anish from 192.168.1.10 port 54120 ssh2
+Dec 21 10:02:10 kali sshd[1025]: Failed password for invalid user admin from 10.0.0.55 port 44312 ssh2
+Dec 21 10:02:22 kali sshd[1026]: Failed password for invalid user root from 10.0.0.55 port 44314 ssh2
+Dec 21 10:02:35 kali sshd[1027]: Failed password for invalid user test from 10.0.0.55 port 44316 ssh2
+Dec 21 10:02:48 kali sshd[1028]: Failed password for root from 10.0.0.55 port 44318 ssh2
+Dec 21 10:03:01 kali sshd[1029]: Failed password for root from 10.0.0.55 port 44320 ssh2
+Dec 21 10:05:10 kali sshd[1040]: Failed password for ubuntu from 203.0.113.15 port 51200 ssh2
+Dec 21 10:05:18 kali sshd[1041]: Failed password for ubuntu from 203.0.113.15 port 51202 ssh2
+Dec 21 10:05:25 kali sshd[1042]: Failed password for ubuntu from 203.0.113.15 port 51204 ssh2
+Dec 21 10:05:32 kali sshd[1043]: Accepted password for ubuntu from 203.0.113.15 port 51206 ssh2
+Dec 21 10:06:00 kali sshd[1050]: Invalid malformed line without ip or user
+Dec 21 10:07:12 kali CRON[1060]: pam_unix(cron:session): session opened for user root
