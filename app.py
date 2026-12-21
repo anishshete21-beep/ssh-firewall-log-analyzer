@@ -1,3 +1,4 @@
+import os
 import streamlit as st
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -394,6 +395,13 @@ with tab_reports:
 # ==========================================================
 with tab_settings:
     st.subheader("⚙️ Detection Rules & Log Sources")
+
+    input_mode = st.radio(
+        "Log Input Mode",
+        ["Use sample / server log paths", "Upload your own log files"],
+        horizontal=True
+    )
+
     with st.form("settings_form"):
         s1, s2 = st.columns(2)
         with s1:
@@ -403,14 +411,49 @@ with tab_settings:
             fw_block_threshold = st.slider("Firewall Block Threshold", 2, 20, 5)
             window_minutes = st.slider("Time Window (minutes)", 1, 30, 5)
 
-        ssh_log_path = st.text_input("SSH Log Path", "sample_logs/auth.log")
-        fw_log_path = st.text_input("Firewall Log Path", "sample_logs/ufw.log")
+        ssh_file = None
+        fw_file = None
+        ssh_log_path = "sample_logs/auth.log"
+        fw_log_path = "sample_logs/ufw.log"
+
+        if input_mode == "Upload your own log files":
+            u1, u2 = st.columns(2)
+            with u1:
+                ssh_file = st.file_uploader("Upload SSH Log (auth.log)", type=["log", "txt"])
+            with u2:
+                fw_file = st.file_uploader("Upload Firewall Log (ufw.log)", type=["log", "txt"])
+        else:
+            ssh_log_path = st.text_input("SSH Log Path", "sample_logs/auth.log")
+            fw_log_path = st.text_input("Firewall Log Path", "sample_logs/ufw.log")
+
         submitted = st.form_submit_button("🔄 Analyze Logs", use_container_width=True)
 
     if submitted:
         try:
-            ssh_events, ssh_skipped = parse_ssh_log(ssh_log_path)
-            fw_events, fw_skipped = parse_firewall_log(fw_log_path)
+            ssh_events, ssh_skipped = [], 0
+            fw_events, fw_skipped = [], 0
+
+            if input_mode == "Upload your own log files":
+                if not ssh_file and not fw_file:
+                    st.warning("Please upload at least one log file before clicking Analyze Logs.")
+                    st.stop()
+
+                os.makedirs("data", exist_ok=True)
+                if ssh_file is not None:
+                    tmp_ssh = os.path.join("data", "uploaded_auth.log")
+                    with open(tmp_ssh, "wb") as f:
+                        f.write(ssh_file.getbuffer())
+                    ssh_events, ssh_skipped = parse_ssh_log(tmp_ssh)
+
+                if fw_file is not None:
+                    tmp_fw = os.path.join("data", "uploaded_ufw.log")
+                    with open(tmp_fw, "wb") as f:
+                        f.write(fw_file.getbuffer())
+                    fw_events, fw_skipped = parse_firewall_log(tmp_fw)
+            else:
+                ssh_events, ssh_skipped = parse_ssh_log(ssh_log_path)
+                fw_events, fw_skipped = parse_firewall_log(fw_log_path)
+
             all_events = ssh_events + fw_events
             alerts = detect_anomalies(
                 all_events,
