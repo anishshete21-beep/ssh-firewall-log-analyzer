@@ -495,17 +495,20 @@ with tab_settings:
                 if ssh_file is not None:
                     with tempfile.NamedTemporaryFile(delete=False, suffix=".log") as tmp:
                         tmp.write(ssh_file.getvalue())
-                        temp_files.append(tmp.name)
-                        ev, sk = parse_ssh_log(tmp.name)
-                        all_events.extend(ev)
-                        total_skipped += sk
+                        ssh_tmp_path = tmp.name
+                    temp_files.append(ssh_tmp_path)
+                    ev, sk = parse_ssh_log(ssh_tmp_path)
+                    all_events.extend(ev)
+                    total_skipped += sk
+
                 if fw_file is not None:
                     with tempfile.NamedTemporaryFile(delete=False, suffix=".log") as tmp:
                         tmp.write(fw_file.getvalue())
-                        temp_files.append(tmp.name)
-                        ev, sk = parse_firewall_log(tmp.name)
-                        all_events.extend(ev)
-                        total_skipped += sk
+                        fw_tmp_path = tmp.name
+                    temp_files.append(fw_tmp_path)
+                    ev, sk = parse_firewall_log(fw_tmp_path)
+                    all_events.extend(ev)
+                    total_skipped += sk
 
                 alerts = detect_anomalies(
                     all_events,
