@@ -1,4 +1,5 @@
 import os
+import tempfile
 import streamlit as st
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -497,9 +498,66 @@ with tab_settings:
 
         submitted = st.form_submit_button("Analyze Logs", use_container_width=True)
 
+    if submitted:
+        all_events = []
+        total_skipped = 0
+        temp_files = []
+
+        try:
+            if input_mode == "Upload your own log files (Linux & Windows)":
+                if ssh_file is not None:
+                    with tempfile.NamedTemporaryFile(delete=False, suffix=".log") as tmp:
+                        tmp.write(ssh_file.getvalue())
+                        temp_files.append(tmp.name)
+                        ev, sk = parse_ssh_log(tmp.name)
+                        all_events.extend(ev)
+                        total_skipped += sk
+                if fw_file is not None:
+                    with tempfile.NamedTemporaryFile(delete=False, suffix=".log") as tmp:
+                        tmp.write(fw_file.getvalue())
+                        temp_files.append(tmp.name)
+                        ev, sk = parse_firewall_log(tmp.name)
+                        all_events.extend(ev)
+                        total_skipped += sk
+            else:
+                if os.path.exists(ssh_log_path):
+                    ev, sk = parse_ssh_log(ssh_log_path)
+                    all_events.extend(ev)
+                    total_skipped += sk
+                if os.path.exists(fw_log_path):
+                    ev, sk = parse_firewall_log(fw_log_path)
+                    all_events.extend(ev)
+                    total_skipped += sk
+
+            alerts = detect_anomalies(
+                all_events,
+                ssh_fail_threshold=ssh_fail_threshold,
+                ssh_success_after_fail=ssh_success_after_fail,
+                fw_block_threshold=fw_block_threshold,
+                window_minutes=window_minutes
+            )
+            save_results(all_events, alerts)
+            st.success(
+                f"Analyzed **{len(all_events)}** events ({total_skipped} lines skipped) "
+                f"and generated **{len(alerts)}** alerts! Switch to the **Dashboard** tab to view results."
+            )
+            st.rerun()
+        finally:
+            for p in temp_files:
+                if os.path.exists(p):
+                    os.remove(p)
+
     with st.expander("How to export your real logs (Linux & Windows)"):
         st.markdown("""
 **Linux (Kali / Ubuntu / Debian):**
 ```bash
-sudo journalctl -u ssh -u sshd --no-pager -o short-iso > my_auth.log
-sudo cp /var/log/ufw.log my_ufw.log
+sudo journalctl -u ssh -u sshd --no-pager -o short-iso > ~/my_auth.log
+sudo journalctl -k --no-pager -o short-iso | grep "UFW" > ~/my_ufw.log
+```
+
+**Windows (PowerShell as Administrator):**
+```powershell
+Get-WinEvent -LogName "OpenSSH/Operational" | Format-List TimeCreated, Message > my_win_ssh.txt
+Copy-Item "C:\\Windows\\System32\\LogFiles\\Firewall\\pfirewall.log" .\\my_pfirewall.log
+```
+""")
