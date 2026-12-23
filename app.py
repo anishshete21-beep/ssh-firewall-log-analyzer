@@ -277,7 +277,7 @@ def build_timeline_table_html(df):
 # ==========================================================
 with tab_dash:
     if events_df.empty:
-        st.info("No data in database yet. Go to the **Settings** tab to load sample logs or upload your own **Linux / Windows** SSH & Firewall logs.")
+        st.info("No data in database yet. Go to the **Settings** tab to upload your **Linux / Windows** SSH & Firewall logs.")
     else:
         crit_count = int((alerts_df["severity"] == "CRITICAL").sum()) if not alerts_df.empty else 0
         high_count = int((alerts_df["severity"] == "HIGH").sum()) if not alerts_df.empty else 0
@@ -460,12 +460,6 @@ with tab_reports:
 with tab_settings:
     st.subheader("Detection Rules & Cross-Platform Log Sources")
 
-    input_mode = st.radio(
-        "Log Input Mode",
-        ["Upload your own log files (Linux & Windows)", "Use sample / server log paths"],
-        horizontal=True
-    )
-
     with st.form("settings_form"):
         s1, s2 = st.columns(2)
         with s1:
@@ -475,36 +469,29 @@ with tab_settings:
             fw_block_threshold = st.slider("Firewall Block Threshold", 2, 20, 5)
             window_minutes = st.slider("Time Window (minutes)", 1, 30, 5)
 
-        ssh_file = None
-        fw_file = None
-        ssh_log_path = "sample_logs/auth.log"
-        fw_log_path = "sample_logs/ufw.log"
-
-        if input_mode == "Upload your own log files (Linux & Windows)":
-            u1, u2 = st.columns(2)
-            with u1:
-                ssh_file = st.file_uploader(
-                    "Upload SSH Log (Linux auth.log / journalctl OR Windows OpenSSH .txt)",
-                    type=["log", "txt"]
-                )
-            with u2:
-                fw_file = st.file_uploader(
-                    "Upload Firewall Log (Linux ufw.log OR Windows pfirewall.log)",
-                    type=["log", "txt"]
-                )
-        else:
-            ssh_log_path = st.text_input("SSH Log Path", "sample_logs/auth.log")
-            fw_log_path = st.text_input("Firewall Log Path", "sample_logs/ufw.log")
+        u1, u2 = st.columns(2)
+        with u1:
+            ssh_file = st.file_uploader(
+                "Upload SSH Log (Linux auth.log / journalctl OR Windows OpenSSH .txt)",
+                type=["log", "txt"]
+            )
+        with u2:
+            fw_file = st.file_uploader(
+                "Upload Firewall Log (Linux ufw.log OR Windows pfirewall.log)",
+                type=["log", "txt"]
+            )
 
         submitted = st.form_submit_button("Analyze Logs", use_container_width=True)
 
     if submitted:
-        all_events = []
-        total_skipped = 0
-        temp_files = []
+        if ssh_file is None and fw_file is None:
+            st.warning("Please upload at least one SSH or Firewall log file before analyzing.")
+        else:
+            all_events = []
+            total_skipped = 0
+            temp_files = []
 
-        try:
-            if input_mode == "Upload your own log files (Linux & Windows)":
+            try:
                 if ssh_file is not None:
                     with tempfile.NamedTemporaryFile(delete=False, suffix=".log") as tmp:
                         tmp.write(ssh_file.getvalue())
@@ -519,33 +506,24 @@ with tab_settings:
                         ev, sk = parse_firewall_log(tmp.name)
                         all_events.extend(ev)
                         total_skipped += sk
-            else:
-                if os.path.exists(ssh_log_path):
-                    ev, sk = parse_ssh_log(ssh_log_path)
-                    all_events.extend(ev)
-                    total_skipped += sk
-                if os.path.exists(fw_log_path):
-                    ev, sk = parse_firewall_log(fw_log_path)
-                    all_events.extend(ev)
-                    total_skipped += sk
 
-            alerts = detect_anomalies(
-                all_events,
-                ssh_fail_threshold=ssh_fail_threshold,
-                ssh_success_after_fail=ssh_success_after_fail,
-                fw_block_threshold=fw_block_threshold,
-                window_minutes=window_minutes
-            )
-            save_results(all_events, alerts)
-            st.success(
-                f"Analyzed **{len(all_events)}** events ({total_skipped} lines skipped) "
-                f"and generated **{len(alerts)}** alerts! Switch to the **Dashboard** tab to view results."
-            )
-            st.rerun()
-        finally:
-            for p in temp_files:
-                if os.path.exists(p):
-                    os.remove(p)
+                alerts = detect_anomalies(
+                    all_events,
+                    ssh_fail_threshold=ssh_fail_threshold,
+                    ssh_success_after_fail_threshold=ssh_success_after_fail,
+                    fw_block_threshold=fw_block_threshold,
+                    window_minutes=window_minutes
+                )
+                save_results(all_events, alerts)
+                st.success(
+                    f"Analyzed **{len(all_events)}** events ({total_skipped} lines skipped) "
+                    f"and generated **{len(alerts)}** alerts! Switch to the **Dashboard** tab to view results."
+                )
+                st.rerun()
+            finally:
+                for p in temp_files:
+                    if os.path.exists(p):
+                        os.remove(p)
 
     with st.expander("How to export your real logs (Linux & Windows)"):
         st.markdown("""
