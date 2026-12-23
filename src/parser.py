@@ -80,6 +80,7 @@ def parse_ssh_log(file_path: str):
                     "username": m.group("user"),
                     "src_ip": m.group("ip"),
                     "action": "FAIL",
+                    "details": line,
                 })
                 continue
 
@@ -89,10 +90,11 @@ def parse_ssh_log(file_path: str):
                 events.append({
                     "timestamp": _normalize_ts(m.group("ts")),
                     "source": "Linux SSH",
-                    "event_type": "SSH_SUCCESS",
+                    "event_type": "SSH_ACCEPTED",
                     "username": m.group("user"),
                     "src_ip": m.group("ip"),
                     "action": "ALLOW",
+                    "details": line,
                 })
                 continue
 
@@ -106,6 +108,7 @@ def parse_ssh_log(file_path: str):
                     "username": m.group("user"),
                     "src_ip": m.group("ip"),
                     "action": "FAIL",
+                    "details": line,
                 })
                 continue
 
@@ -115,10 +118,11 @@ def parse_ssh_log(file_path: str):
                 events.append({
                     "timestamp": last_win_ts,
                     "source": "Windows SSH",
-                    "event_type": "SSH_SUCCESS",
+                    "event_type": "SSH_ACCEPTED",
                     "username": m.group("user"),
                     "src_ip": m.group("ip"),
                     "action": "ALLOW",
+                    "details": line,
                 })
                 continue
 
@@ -149,6 +153,7 @@ def parse_firewall_log(file_path: str):
                     "username": "-",
                     "src_ip": m.group("ip"),
                     "action": "BLOCK" if act == "BLOCK" else "ALLOW",
+                    "details": line,
                 })
                 continue
 
@@ -164,6 +169,7 @@ def parse_firewall_log(file_path: str):
                     "username": "-",
                     "src_ip": m.group("ip"),
                     "action": "BLOCK" if is_block else "ALLOW",
+                    "details": line,
                 })
                 continue
 
