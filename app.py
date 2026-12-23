@@ -10,7 +10,7 @@ from src.detector import detect_anomalies
 from src.database import save_results, load_events, load_alerts
 
 st.set_page_config(
-    page_title="SIEM | Cross-Platform Log Analyzer",
+    page_title="SIEM | Linux Log Analyzer",
     page_icon="🛡️",
     layout="wide",
     initial_sidebar_state="collapsed"
@@ -211,7 +211,7 @@ button[data-baseweb="tab"][aria-selected="true"] {
 st.markdown(
     '<div class="siem-brand-bar">'
     '<div class="siem-brand-title">🛡️ SIEM &nbsp;|&nbsp; SSH &amp; Firewall Log Analyzer</div>'
-    '<div class="siem-brand-sub">Linux &bull; Windows Supported</div>'
+    '<div class="siem-brand-sub">Linux (auth.log &bull; ufw.log)</div>'
     '</div>',
     unsafe_allow_html=True
 )
@@ -277,7 +277,7 @@ def build_timeline_table_html(df):
 # ==========================================================
 with tab_dash:
     if events_df.empty:
-        st.info("No data in database yet. Go to the **Settings** tab to upload your **Linux / Windows** SSH & Firewall logs.")
+        st.info("No data in database yet. Go to the **Settings** tab to upload your Linux SSH & UFW logs.")
     else:
         crit_count = int((alerts_df["severity"] == "CRITICAL").sum()) if not alerts_df.empty else 0
         high_count = int((alerts_df["severity"] == "HIGH").sum()) if not alerts_df.empty else 0
@@ -458,7 +458,7 @@ with tab_reports:
 # TAB 5: SETTINGS
 # ==========================================================
 with tab_settings:
-    st.subheader("Detection Rules & Cross-Platform Log Sources")
+    st.subheader("Detection Rules & Linux Log Upload")
 
     with st.form("settings_form"):
         s1, s2 = st.columns(2)
@@ -472,12 +472,12 @@ with tab_settings:
         u1, u2 = st.columns(2)
         with u1:
             ssh_file = st.file_uploader(
-                "Upload SSH Log (Linux auth.log / journalctl OR Windows OpenSSH .txt)",
+                "Upload SSH Log (auth.log / journalctl)",
                 type=["log", "txt"]
             )
         with u2:
             fw_file = st.file_uploader(
-                "Upload Firewall Log (Linux ufw.log OR Windows pfirewall.log)",
+                "Upload Firewall Log (ufw.log / journalctl)",
                 type=["log", "txt"]
             )
 
@@ -522,7 +522,7 @@ with tab_settings:
                 if len(all_events) == 0:
                     st.warning(
                         f"Analyzed **0** events ({total_skipped} lines skipped). "
-                        "Check that your uploaded files contain valid SSH login attempts or UFW/Firewall entries."
+                        "Check that your uploaded files contain valid Linux SSH login attempts or UFW entries."
                     )
                 else:
                     st.success(
@@ -536,17 +536,10 @@ with tab_settings:
                     if os.path.exists(p):
                         os.remove(p)
 
-    with st.expander("How to export your real logs (Linux & Windows)"):
+    with st.expander("How to export your real Linux logs"):
         st.markdown("""
-**Linux (Kali / Ubuntu / Debian):**
 ```bash
 sudo journalctl -u ssh -u sshd --no-pager -o short-iso > ~/my_auth.log
 sudo journalctl -k --no-pager -o short-iso | grep "UFW" > ~/my_ufw.log
-```
-
-**Windows (PowerShell as Administrator):**
-```powershell
-Get-WinEvent -LogName "OpenSSH/Operational" | Format-List TimeCreated, Message > my_win_ssh.txt
-Copy-Item "C:\\Windows\\System32\\LogFiles\\Firewall\\pfirewall.log" .\\my_pfirewall.log
 ```
 """)
