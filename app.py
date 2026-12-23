@@ -515,11 +515,19 @@ with tab_settings:
                     window_minutes=window_minutes
                 )
                 save_results(all_events, alerts)
-                st.success(
-                    f"Analyzed **{len(all_events)}** events ({total_skipped} lines skipped) "
-                    f"and generated **{len(alerts)}** alerts! Switch to the **Dashboard** tab to view results."
-                )
-                st.rerun()
+
+                if len(all_events) == 0:
+                    st.warning(
+                        f"Analyzed **0** events ({total_skipped} lines skipped). "
+                        "Check that your uploaded files contain valid SSH login attempts or UFW/Firewall entries."
+                    )
+                else:
+                    st.success(
+                        f"Analyzed **{len(all_events)}** events ({total_skipped} lines skipped) "
+                        f"and generated **{len(alerts)}** alerts! Refresh or switch to the **Dashboard** tab to view results."
+                    )
+            except Exception as e:
+                st.error(f"Error while analyzing logs: {e}")
             finally:
                 for p in temp_files:
                     if os.path.exists(p):
