@@ -1,19 +1,36 @@
 import csv
+import hashlib
+import hmac
 import io
 import os
 import re
+import secrets
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 
-from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
+from fastapi import Cookie, FastAPI, Form, Header, HTTPException, Request
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 
 app = FastAPI(title="SIEM Live Agent & Dashboard")
 
 API_KEY = os.environ.get("SIEM_API_KEY", "change-me-siem-key")
 DB_PATH = os.environ.get("SIEM_DB_PATH", "data/siem_live.db")
+
+ADMIN_USER = os.environ.get("SIEM_ADMIN_USER", "admin")
+ADMIN_PASS = os.environ.get("SIEM_ADMIN_PASS", "admin123")
+SESSION_SECRET = os.environ.get("SIEM_SESSION_SECRET", secrets.token_hex(32))
+
+RETENTION_OPTIONS = {
+    "1h": ("1 Hour", 1),
+    "2h": ("2 Hours", 2),
+    "3h": ("3 Hours", 3),
+    "24h": ("24 Hours", 24),
+    "3d": ("3 Days", 72),
+    "30d": ("1 Month (30d)", 720),
+    "365d": ("1 Year (Max)", 8760),
+}
 
 os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
 
@@ -44,10 +61,52 @@ def init_db():
                 details TEXT
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            )
+        """)
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES ('retention', '24h')"
+        )
         conn.commit()
 
 
 init_db()
+
+
+def get_retention_key() -> str:
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key='retention'").fetchone()
+    if row and row[0] in RETENTION_OPTIONS:
+        return row[0]
+    return "24h"
+
+
+def purge_old_records(conn):
+    row = conn.execute("SELECT value FROM settings WHERE key='retention'").fetchone()
+    key = row[0] if row and row[0] in RETENTION_OPTIONS else "24h"
+    hours = RETENTION_OPTIONS[key][1]
+    cutoff = (datetime.now() - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
+    conn.execute("DELETE FROM events WHERE timestamp < ?", (cutoff,))
+    conn.execute("DELETE FROM alerts WHERE timestamp < ?", (cutoff,))
+
+
+def make_session_token(username: str) -> str:
+    sig = hmac.new(SESSION_SECRET.encode(), username.encode(), hashlib.sha256).hexdigest()
+    return f"{username}:{sig}"
+
+
+def is_authenticated(token: Optional[str]) -> bool:
+    if not token or ":" not in token:
+        return False
+    username, sig = token.split(":", 1)
+    if not hmac.compare_digest(username, ADMIN_USER):
+        return False
+    expected = hmac.new(SESSION_SECRET.encode(), username.encode(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expected)
+
 
 RE_SSH_FAIL = re.compile(
     r"^(?P<ts>(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}|[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})).*?"
@@ -164,6 +223,73 @@ class IngestPayload(BaseModel):
     raw_line: str
 
 
+class RetentionPayload(BaseModel):
+    retention: str
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_page(error: str = ""):
+    err_html = f'<div class="err">{error}</div>' if error else ""
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Login | SIEM Dashboard</title>
+<style>
+  body {{ margin:0; font-family:'Inter',system-ui,sans-serif; background:#0b0f19; color:#e2e8f0; display:flex; align-items:center; justify-content:center; min-height:100vh; }}
+  .card {{ background:#111827; border:1px solid #1f2937; border-radius:12px; padding:32px 28px; width:100%; max-width:360px; box-shadow:0 20px 40px rgba(0,0,0,0.4); }}
+  h1 {{ margin:0 0 6px 0; font-size:1.25rem; color:#f8fafc; }}
+  p {{ margin:0 0 20px 0; font-size:0.84rem; color:#94a3b8; }}
+  label {{ display:block; font-size:0.78rem; color:#94a3b8; text-transform:uppercase; font-weight:600; margin-bottom:6px; }}
+  input {{ width:100%; box-sizing:border-box; padding:10px 12px; border-radius:8px; border:1px solid #334155; background:#0f172a; color:#f8fafc; font-size:0.9rem; margin-bottom:14px; }}
+  input:focus {{ outline:none; border-color:#38bdf8; }}
+  button {{ width:100%; background:#38bdf8; color:#0b0f19; border:none; border-radius:8px; padding:11px; font-weight:700; font-size:0.92rem; cursor:pointer; }}
+  button:hover {{ background:#7dd3fc; }}
+  .err {{ background:rgba(239,68,68,.15); border:1px solid rgba(239,68,68,.4); color:#f87171; padding:8px 12px; border-radius:8px; font-size:0.82rem; margin-bottom:14px; }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>SIEM | Live Log Analyzer</h1>
+    <p>Sign in to access the dashboard</p>
+    {err_html}
+    <form method="POST" action="/login">
+      <label for="username">Username</label>
+      <input id="username" name="username" type="text" required autofocus placeholder="Enter username">
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" required placeholder="Enter password">
+      <button type="submit">Sign In</button>
+    </form>
+  </div>
+</body>
+</html>"""
+
+
+@app.post("/login")
+def login_submit(username: str = Form(...), password: str = Form(...)):
+    user_ok = hmac.compare_digest(username.strip(), ADMIN_USER)
+    pass_ok = hmac.compare_digest(password, ADMIN_PASS)
+    if not (user_ok and pass_ok):
+        return RedirectResponse("/login?error=Invalid+username+or+password", status_code=303)
+    resp = RedirectResponse("/", status_code=303)
+    resp.set_cookie(
+        key="siem_session",
+        value=make_session_token(ADMIN_USER),
+        httponly=True,
+        samesite="lax",
+        max_age=86400 * 7,
+    )
+    return resp
+
+
+@app.get("/logout")
+def logout():
+    resp = RedirectResponse("/login", status_code=303)
+    resp.delete_cookie("siem_session")
+    return resp
+
+
 @app.post("/api/ingest")
 def ingest(payload: IngestPayload, x_api_key: Optional[str] = Header(default=None)):
     if x_api_key != API_KEY:
@@ -174,6 +300,7 @@ def ingest(payload: IngestPayload, x_api_key: Optional[str] = Header(default=Non
         return {"status": "ignored"}
 
     with sqlite3.connect(DB_PATH) as conn:
+        purge_old_records(conn)
         conn.execute(
             """INSERT INTO events (timestamp, host, source, event_type, username, src_ip, action, details)
                VALUES (:timestamp, :host, :source, :event_type, :username, :src_ip, :action, :details)""",
@@ -184,21 +311,43 @@ def ingest(payload: IngestPayload, x_api_key: Optional[str] = Header(default=Non
     return {"status": "ingested", "event_type": ev["event_type"]}
 
 
-@app.get("/api/summary")
-def summary():
+@app.post("/api/retention")
+def set_retention(payload: RetentionPayload, siem_session: Optional[str] = Cookie(default=None)):
+    if not is_authenticated(siem_session):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    if payload.retention not in RETENTION_OPTIONS:
+        raise HTTPException(status_code=400, detail="Invalid retention option")
+
     with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('retention', ?)",
+            (payload.retention,),
+        )
+        purge_old_records(conn)
+        conn.commit()
+    return {"status": "ok", "retention": payload.retention}
+
+
+@app.get("/api/summary")
+def summary(siem_session: Optional[str] = Cookie(default=None)):
+    if not is_authenticated(siem_session):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    with sqlite3.connect(DB_PATH) as conn:
+        purge_old_records(conn)
+        conn.commit()
         conn.row_factory = sqlite3.Row
         events = [dict(r) for r in conn.execute("SELECT * FROM events ORDER BY id DESC LIMIT 100").fetchall()]
         alerts = [dict(r) for r in conn.execute("SELECT * FROM alerts ORDER BY id DESC LIMIT 50").fetchall()]
         hosts = [r[0] for r in conn.execute("SELECT DISTINCT host FROM events").fetchall()]
         total_events = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        retention = get_retention_key()
 
     counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
     for a in alerts:
         if a["severity"] in counts:
             counts[a["severity"]] += 1
 
-    # Aggregate event types for chart
     type_counts = {}
     for e in events:
         t = e["event_type"]
@@ -211,6 +360,7 @@ def summary():
         "alerts": alerts,
         "hosts": hosts,
         "total_events": total_events,
+        "retention": retention,
     }
 
 
@@ -229,8 +379,12 @@ def _csv_response(filename: str, rows: list, fieldnames: list):
 
 
 @app.get("/api/export/events")
-def export_events():
+def export_events(siem_session: Optional[str] = Cookie(default=None)):
+    if not is_authenticated(siem_session):
+        raise HTTPException(status_code=401, detail="Unauthorized")
     with sqlite3.connect(DB_PATH) as conn:
+        purge_old_records(conn)
+        conn.commit()
         conn.row_factory = sqlite3.Row
         rows = [dict(r) for r in conn.execute("SELECT * FROM events ORDER BY id DESC").fetchall()]
     return _csv_response(
@@ -241,8 +395,12 @@ def export_events():
 
 
 @app.get("/api/export/alerts")
-def export_alerts():
+def export_alerts(siem_session: Optional[str] = Cookie(default=None)):
+    if not is_authenticated(siem_session):
+        raise HTTPException(status_code=401, detail="Unauthorized")
     with sqlite3.connect(DB_PATH) as conn:
+        purge_old_records(conn)
+        conn.commit()
         conn.row_factory = sqlite3.Row
         rows = [dict(r) for r in conn.execute("SELECT * FROM alerts ORDER BY id DESC").fetchall()]
     return _csv_response(
@@ -290,9 +448,18 @@ echo "[+] Done! siem-agent is running and streaming live SSH & UFW logs to {serv
 
 
 @app.get("/", response_class=HTMLResponse)
-def dashboard(request: Request):
+def dashboard(request: Request, siem_session: Optional[str] = Cookie(default=None)):
+    if not is_authenticated(siem_session):
+        return RedirectResponse("/login", status_code=303)
+
     server_url = str(request.base_url).rstrip("/")
     install_cmd = f"curl -fsSL {server_url}/install.sh | sudo bash"
+    current_ret = get_retention_key()
+    options_html = "".join(
+        f'<option value="{k}" {"selected" if k == current_ret else ""}>{label}</option>'
+        for k, (label, _) in RETENTION_OPTIONS.items()
+    )
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -303,9 +470,14 @@ def dashboard(request: Request):
 <style>
   body {{ margin:0; font-family: 'Inter', system-ui, sans-serif; background:#0b0f19; color:#e2e8f0; }}
   .wrap {{ max-width: 1320px; margin: 0 auto; padding: 20px; }}
-  .topbar {{ background:linear-gradient(90deg,#111827,#1e293b); border:1px solid #1f2937; border-radius:10px; padding:16px 22px; display:flex; justify-content:space-between; align-items:center; margin-bottom:18px; flex-wrap:wrap; gap:10px; }}
-  .title {{ font-size:1.25rem; font-weight:700; color:#f8fafc; }}
-  .pill {{ background:#0f172a; border:1px solid #334155; color:#38bdf8; padding:4px 12px; border-radius:999px; font-size:0.78rem; font-weight:600; }}
+  .topbar {{ background:linear-gradient(90deg,#111827,#1e293b); border:1px solid #1f2937; border-radius:10px; padding:14px 22px; display:flex; justify-content:space-between; align-items:center; margin-bottom:18px; flex-wrap:wrap; gap:10px; }}
+  .title {{ font-size:1.2rem; font-weight:700; color:#f8fafc; }}
+  .topbar-right {{ display:flex; align-items:center; gap:10px; flex-wrap:wrap; }}
+  .pill {{ background:#0f172a; border:1px solid #334155; color:#38bdf8; padding:5px 12px; border-radius:999px; font-size:0.78rem; font-weight:600; }}
+  .ret-wrap {{ display:flex; align-items:center; gap:6px; font-size:0.78rem; color:#94a3b8; }}
+  .ret-select {{ background:#0f172a; color:#f8fafc; border:1px solid #334155; border-radius:6px; padding:5px 8px; font-size:0.78rem; font-weight:600; }}
+  .btn-logout {{ background:#1e293b; color:#f87171; border:1px solid #334155; border-radius:6px; padding:5px 12px; font-size:0.78rem; font-weight:600; text-decoration:none; }}
+  .btn-logout:hover {{ background:#334155; }}
   .grid4 {{ display:grid; grid-template-columns:repeat(4,1fr); gap:14px; margin-bottom:18px; }}
   .grid2 {{ display:grid; grid-template-columns:1fr 1fr; gap:14px; margin-bottom:18px; }}
   @media (max-width: 800px) {{ .grid4, .grid2 {{ grid-template-columns:1fr; }} }}
@@ -317,12 +489,16 @@ def dashboard(request: Request):
   .kpi-label {{ font-size:0.75rem; color:#94a3b8; text-transform:uppercase; font-weight:600; }}
   .kpi-val {{ font-size:2rem; font-weight:700; font-family:monospace; margin-top:4px; }}
   .panel {{ background:#111827; border:1px solid #1f2937; border-radius:10px; padding:16px 20px; margin-bottom:18px; }}
-  .panel-head {{ display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1f2937; padding-bottom:8px; margin-bottom:12px; }}
+  .panel-head {{ display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1f2937; padding-bottom:8px; margin-bottom:12px; gap:10px; flex-wrap:wrap; }}
   .panel-head h3 {{ margin:0; font-size:0.95rem; color:#f1f5f9; }}
   .btn-export {{ background:#0f172a; color:#38bdf8; border:1px solid #334155; border-radius:6px; padding:5px 11px; font-size:0.78rem; font-weight:600; text-decoration:none; cursor:pointer; }}
   .btn-export:hover {{ background:#1e293b; }}
+  .btn-toggle {{ background:#0f172a; color:#cbd5e1; border:1px solid #334155; border-radius:6px; padding:6px 12px; font-size:0.78rem; font-weight:600; cursor:pointer; }}
+  .btn-toggle:hover {{ background:#1e293b; }}
   .cmd-box {{ display:flex; gap:10px; align-items:center; background:#0f172a; border:1px solid #334155; border-radius:8px; padding:10px 14px; font-family:monospace; font-size:0.86rem; color:#38bdf8; overflow-x:auto; }}
-  .cmd-box button {{ margin-left:auto; background:#38bdf8; color:#0b0f19; border:none; border-radius:6px; padding:6px 12px; font-weight:600; cursor:pointer; }}
+  .cmd-box .cmd-actions {{ margin-left:auto; display:flex; gap:8px; flex-shrink:0; }}
+  .btn-copy {{ background:#38bdf8; color:#0b0f19; border:none; border-radius:6px; padding:6px 12px; font-weight:600; cursor:pointer; }}
+  .masked {{ color:#64748b; letter-spacing:2px; }}
   .chart-box {{ position:relative; height:220px; width:100%; }}
   table {{ width:100%; border-collapse:collapse; font-size:0.84rem; }}
   th {{ text-align:left; color:#64748b; font-size:0.74rem; text-transform:uppercase; padding:8px; border-bottom:1px solid #1f2937; }}
@@ -340,14 +516,28 @@ def dashboard(request: Request):
 <div class="wrap">
   <div class="topbar">
     <div class="title">SIEM | Live Linux SSH &amp; Firewall Analyzer</div>
-    <div class="pill" id="live-status">● Live Auto-Refresh (5s)</div>
+    <div class="topbar-right">
+      <div class="ret-wrap">
+        <span>Keep Events:</span>
+        <select id="ret-select" class="ret-select" onchange="updateRetention(this.value)">
+          {options_html}
+        </select>
+      </div>
+      <div class="pill" id="live-status">● Live Auto-Refresh (5s)</div>
+      <a class="btn-logout" href="/logout">Logout</a>
+    </div>
   </div>
 
   <div class="panel">
-    <div class="panel-head"><h3>Connect Any Linux Machine (Wazuh-Style One-Line Agent)</h3></div>
-    <div class="cmd-box">
-      <span id="install-cmd">{install_cmd}</span>
-      <button onclick="navigator.clipboard.writeText(document.getElementById('install-cmd').innerText);this.innerText='Copied!'">Copy</button>
+    <div class="panel-head">
+      <h3>Connect Any Linux Machine (One-Line Agent)</h3>
+      <button class="btn-toggle" id="toggle-cmd-btn" onclick="toggleCmd()">Hide Link</button>
+    </div>
+    <div class="cmd-box" id="cmd-box">
+      <span id="install-cmd" data-cmd="{install_cmd}">{install_cmd}</span>
+      <div class="cmd-actions">
+        <button class="btn-copy" onclick="copyCmd(this)">Copy</button>
+      </div>
     </div>
   </div>
 
@@ -389,6 +579,38 @@ def dashboard(request: Request):
 </div>
 
 <script>
+let cmdHidden = false;
+function toggleCmd() {{
+  const el = document.getElementById('install-cmd');
+  const btn = document.getElementById('toggle-cmd-btn');
+  cmdHidden = !cmdHidden;
+  if (cmdHidden) {{
+    el.innerText = '••••••••••••••••••••••••••••••••••••••••••••••••••';
+    el.classList.add('masked');
+    btn.innerText = 'Show Link';
+  }} else {{
+    el.innerText = el.dataset.cmd;
+    el.classList.remove('masked');
+    btn.innerText = 'Hide Link';
+  }}
+}}
+
+function copyCmd(btn) {{
+  const cmd = document.getElementById('install-cmd').dataset.cmd;
+  navigator.clipboard.writeText(cmd);
+  btn.innerText = 'Copied!';
+  setTimeout(() => btn.innerText = 'Copy', 1500);
+}}
+
+async function updateRetention(val) {{
+  await fetch('/api/retention', {{
+    method: 'POST',
+    headers: {{ 'Content-Type': 'application/json' }},
+    body: JSON.stringify({{ retention: val }})
+  }});
+  refresh();
+}}
+
 const eventsChart = new Chart(document.getElementById('eventsChart'), {{
   type: 'bar',
   data: {{ labels: [], datasets: [{{ label: 'Events', data: [], backgroundColor: '#38bdf8', borderRadius: 6 }}] }},
@@ -417,11 +639,18 @@ const alertsChart = new Chart(document.getElementById('alertsChart'), {{
 async function refresh() {{
   try {{
     const res = await fetch('/api/summary');
+    if (res.status === 401) {{
+      window.location.href = '/login';
+      return;
+    }}
     const data = await res.json();
     document.getElementById('k-crit').innerText = data.counts.CRITICAL;
     document.getElementById('k-high').innerText = data.counts.HIGH;
     document.getElementById('k-med').innerText = data.counts.MEDIUM;
     document.getElementById('k-tot').innerText = data.total_events;
+    if (data.retention) {{
+      document.getElementById('ret-select').value = data.retention;
+    }}
 
     const tc = data.type_counts || {{}};
     eventsChart.data.labels = Object.keys(tc);
