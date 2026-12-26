@@ -8,7 +8,9 @@ import secrets
 import sqlite3
 from datetime import datetime, timedelta
 from typing import Optional
+from urllib.parse import urlencode
 
+import httpx
 from fastapi import Cookie, FastAPI, Form, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel
@@ -22,6 +24,11 @@ ADMIN_USER = os.environ.get("SIEM_ADMIN_USER", "admin")
 ADMIN_PASS = os.environ.get("SIEM_ADMIN_PASS", "admin123")
 SESSION_SECRET = os.environ.get("SIEM_SESSION_SECRET", secrets.token_hex(32))
 
+GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "")
+GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "")
+GITHUB_CLIENT_ID = os.environ.get("GITHUB_CLIENT_ID", "")
+GITHUB_CLIENT_SECRET = os.environ.get("GITHUB_CLIENT_SECRET", "")
+
 RETENTION_OPTIONS = {
     "1h": ("1 Hour", 1),
     "2h": ("2 Hours", 2),
@@ -33,6 +40,19 @@ RETENTION_OPTIONS = {
 }
 
 os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+
+
+def hash_password(password: str, salt: Optional[str] = None) -> str:
+    salt = salt or secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 100_000)
+    return f"{salt}${dk.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    if "$" not in stored:
+        return False
+    salt, _ = stored.split("$", 1)
+    return hmac.compare_digest(hash_password(password, salt), stored)
 
 
 def init_db():
@@ -67,9 +87,24 @@ def init_db():
                 value TEXT
             )
         """)
-        conn.execute(
-            "INSERT OR IGNORE INTO settings (key, value) VALUES ('retention', '24h')"
-        )
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                email TEXT,
+                password_hash TEXT,
+                provider TEXT DEFAULT 'local',
+                created_at TEXT
+            )
+        """)
+        conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('retention', '24h')")
+        # Seed default admin account if not present
+        existing = conn.execute("SELECT 1 FROM users WHERE username=?", (ADMIN_USER,)).fetchone()
+        if not existing:
+            conn.execute(
+                "INSERT INTO users (username, email, password_hash, provider, created_at) VALUES (?,?,?,?,?)",
+                (ADMIN_USER, "", hash_password(ADMIN_PASS), "local", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+            )
         conn.commit()
 
 
@@ -98,14 +133,29 @@ def make_session_token(username: str) -> str:
     return f"{username}:{sig}"
 
 
-def is_authenticated(token: Optional[str]) -> bool:
+def get_current_user(token: Optional[str]) -> Optional[str]:
     if not token or ":" not in token:
-        return False
+        return None
     username, sig = token.split(":", 1)
-    if not hmac.compare_digest(username, ADMIN_USER):
-        return False
     expected = hmac.new(SESSION_SECRET.encode(), username.encode(), hashlib.sha256).hexdigest()
-    return hmac.compare_digest(sig, expected)
+    if hmac.compare_digest(sig, expected):
+        return username
+    return None
+
+
+def is_authenticated(token: Optional[str]) -> bool:
+    return get_current_user(token) is not None
+
+
+def set_login_cookie(resp: RedirectResponse, username: str) -> RedirectResponse:
+    resp.set_cookie(
+        key="siem_session",
+        value=make_session_token(username),
+        httponly=True,
+        samesite="lax",
+        max_age=86400 * 7,
+    )
+    return resp
 
 
 RE_SSH_FAIL = re.compile(
@@ -227,6 +277,30 @@ class RetentionPayload(BaseModel):
     retention: str
 
 
+AUTH_CSS = """
+  body { margin:0; font-family:'Inter',system-ui,sans-serif; background:#0b0f19; color:#e2e8f0; display:flex; align-items:center; justify-content:center; min-height:100vh; padding:16px; }
+  .card { background:#111827; border:1px solid #1f2937; border-radius:12px; padding:32px 28px; width:100%; max-width:390px; box-shadow:0 20px 40px rgba(0,0,0,0.45); }
+  h1 { margin:0 0 6px 0; font-size:1.25rem; color:#f8fafc; }
+  p.sub { margin:0 0 20px 0; font-size:0.84rem; color:#94a3b8; }
+  label { display:block; font-size:0.76rem; color:#94a3b8; text-transform:uppercase; font-weight:600; margin-bottom:6px; }
+  input { width:100%; box-sizing:border-box; padding:10px 12px; border-radius:8px; border:1px solid #334155; background:#0f172a; color:#f8fafc; font-size:0.9rem; margin-bottom:14px; }
+  input:focus { outline:none; border-color:#38bdf8; }
+  .btn-primary { width:100%; background:#38bdf8; color:#0b0f19; border:none; border-radius:8px; padding:11px; font-weight:700; font-size:0.92rem; cursor:pointer; }
+  .btn-primary:hover { background:#7dd3fc; }
+  .divider { display:flex; align-items:center; gap:10px; margin:18px 0; color:#64748b; font-size:0.75rem; text-transform:uppercase; }
+  .divider::before, .divider::after { content:''; flex:1; height:1px; background:#1f2937; }
+  .oauth-btn { display:flex; align-items:center; justify-content:center; gap:10px; width:100%; box-sizing:border-box; padding:10px 12px; border-radius:8px; border:1px solid #334155; background:#0f172a; color:#e2e8f0; text-decoration:none; font-size:0.88rem; font-weight:600; margin-bottom:10px; transition:background .15s; }
+  .oauth-btn:hover { background:#1e293b; border-color:#475569; }
+  .err { background:rgba(239,68,68,.15); border:1px solid rgba(239,68,68,.4); color:#f87171; padding:8px 12px; border-radius:8px; font-size:0.82rem; margin-bottom:14px; }
+  .switch { margin-top:16px; text-align:center; font-size:0.84rem; color:#94a3b8; }
+  .switch a { color:#38bdf8; text-decoration:none; font-weight:600; }
+  .switch a:hover { text-decoration:underline; }
+"""
+
+GOOGLE_SVG = """<svg width="18" height="18" viewBox="0 0 24 24"><path fill="#4285F4" d="M23.52 12.27c0-.85-.08-1.68-.22-2.48H12v4.69h6.46c-.28 1.5-1.12 2.77-2.39 3.62v3.01h3.87c2.26-2.08 3.58-5.15 3.58-8.84z"/><path fill="#34A853" d="M12 24c3.24 0 5.95-1.07 7.93-2.9l-3.87-3.01c-1.07.72-2.44 1.15-4.06 1.15-3.13 0-5.78-2.11-6.73-4.96H1.28v3.11C3.25 21.31 7.31 24 12 24z"/><path fill="#FBBC05" d="M5.27 14.28c-.24-.72-.38-1.49-.38-2.28s.14-1.56.38-2.28V6.61H1.28C.47 8.23 0 10.06 0 12s.47 3.77 1.28 5.39l3.99-3.11z"/><path fill="#EA4335" d="M12 4.76c1.76 0 3.34.61 4.58 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0 7.31 0 3.25 2.69 1.28 6.61l3.99 3.11c.95-2.85 3.6-4.96 6.73-4.96z"/></svg>"""
+GITHUB_SVG = """<svg width="18" height="18" viewBox="0 0 24 24" fill="#e2e8f0"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56v-2c-3.2.7-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.18-3.08-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.16 1.18a10.96 10.96 0 0 1 5.76 0c2.19-1.49 3.16-1.18 3.16-1.18.62 1.58.23 2.75.11 3.04.74.8 1.18 1.83 1.18 3.08 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.06.78 2.13v3.16c0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>"""
+
+
 @app.get("/login", response_class=HTMLResponse)
 def login_page(error: str = ""):
     err_html = f'<div class="err">{error}</div>' if error else ""
@@ -235,32 +309,25 @@ def login_page(error: str = ""):
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Login | SIEM Dashboard</title>
-<style>
-  body {{ margin:0; font-family:'Inter',system-ui,sans-serif; background:#0b0f19; color:#e2e8f0; display:flex; align-items:center; justify-content:center; min-height:100vh; }}
-  .card {{ background:#111827; border:1px solid #1f2937; border-radius:12px; padding:32px 28px; width:100%; max-width:360px; box-shadow:0 20px 40px rgba(0,0,0,0.4); }}
-  h1 {{ margin:0 0 6px 0; font-size:1.25rem; color:#f8fafc; }}
-  p {{ margin:0 0 20px 0; font-size:0.84rem; color:#94a3b8; }}
-  label {{ display:block; font-size:0.78rem; color:#94a3b8; text-transform:uppercase; font-weight:600; margin-bottom:6px; }}
-  input {{ width:100%; box-sizing:border-box; padding:10px 12px; border-radius:8px; border:1px solid #334155; background:#0f172a; color:#f8fafc; font-size:0.9rem; margin-bottom:14px; }}
-  input:focus {{ outline:none; border-color:#38bdf8; }}
-  button {{ width:100%; background:#38bdf8; color:#0b0f19; border:none; border-radius:8px; padding:11px; font-weight:700; font-size:0.92rem; cursor:pointer; }}
-  button:hover {{ background:#7dd3fc; }}
-  .err {{ background:rgba(239,68,68,.15); border:1px solid rgba(239,68,68,.4); color:#f87171; padding:8px 12px; border-radius:8px; font-size:0.82rem; margin-bottom:14px; }}
-</style>
+<title>Sign In | SIEM Dashboard</title>
+<style>{AUTH_CSS}</style>
 </head>
 <body>
   <div class="card">
     <h1>SIEM | Live Log Analyzer</h1>
-    <p>Sign in to access the dashboard</p>
+    <p class="sub">Sign in to access your dashboard</p>
     {err_html}
+    <a class="oauth-btn" href="/auth/google">{GOOGLE_SVG} Continue with Google</a>
+    <a class="oauth-btn" href="/auth/github">{GITHUB_SVG} Continue with GitHub</a>
+    <div class="divider">or sign in with username</div>
     <form method="POST" action="/login">
       <label for="username">Username</label>
       <input id="username" name="username" type="text" required autofocus placeholder="Enter username">
       <label for="password">Password</label>
       <input id="password" name="password" type="password" required placeholder="Enter password">
-      <button type="submit">Sign In</button>
+      <button class="btn-primary" type="submit">Sign In</button>
     </form>
+    <div class="switch">Don't have an account? <a href="/signup">Sign Up</a></div>
   </div>
 </body>
 </html>"""
@@ -268,19 +335,159 @@ def login_page(error: str = ""):
 
 @app.post("/login")
 def login_submit(username: str = Form(...), password: str = Form(...)):
-    user_ok = hmac.compare_digest(username.strip(), ADMIN_USER)
-    pass_ok = hmac.compare_digest(password, ADMIN_PASS)
-    if not (user_ok and pass_ok):
+    uname = username.strip()
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute("SELECT password_hash FROM users WHERE username=? AND provider='local'", (uname,)).fetchone()
+    if not row or not verify_password(password, row[0]):
         return RedirectResponse("/login?error=Invalid+username+or+password", status_code=303)
-    resp = RedirectResponse("/", status_code=303)
-    resp.set_cookie(
-        key="siem_session",
-        value=make_session_token(ADMIN_USER),
-        httponly=True,
-        samesite="lax",
-        max_age=86400 * 7,
-    )
-    return resp
+    return set_login_cookie(RedirectResponse("/", status_code=303), uname)
+
+
+@app.get("/signup", response_class=HTMLResponse)
+def signup_page(error: str = ""):
+    err_html = f'<div class="err">{error}</div>' if error else ""
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Sign Up | SIEM Dashboard</title>
+<style>{AUTH_CSS}</style>
+</head>
+<body>
+  <div class="card">
+    <h1>Create Account</h1>
+    <p class="sub">Sign up for SIEM Live Log Analyzer</p>
+    {err_html}
+    <a class="oauth-btn" href="/auth/google">{GOOGLE_SVG} Sign up with Google</a>
+    <a class="oauth-btn" href="/auth/github">{GITHUB_SVG} Sign up with GitHub</a>
+    <div class="divider">or create with email</div>
+    <form method="POST" action="/signup">
+      <label for="username">Username</label>
+      <input id="username" name="username" type="text" required placeholder="Choose a username">
+      <label for="email">Email</label>
+      <input id="email" name="email" type="email" required placeholder="you@example.com">
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" required minlength="6" placeholder="At least 6 characters">
+      <button class="btn-primary" type="submit">Create Account</button>
+    </form>
+    <div class="switch">Already have an account? <a href="/login">Sign In</a></div>
+  </div>
+</body>
+</html>"""
+
+
+@app.post("/signup")
+def signup_submit(username: str = Form(...), email: str = Form(...), password: str = Form(...)):
+    uname = username.strip()
+    if len(uname) < 3 or len(password) < 6:
+        return RedirectResponse("/signup?error=Username+must+be+3%2B+chars+and+password+6%2B+chars", status_code=303)
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute(
+                "INSERT INTO users (username, email, password_hash, provider, created_at) VALUES (?,?,?,?,?)",
+                (uname, email.strip(), hash_password(password), "local", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+            )
+            conn.commit()
+    except sqlite3.IntegrityError:
+        return RedirectResponse("/signup?error=Username+already+exists", status_code=303)
+    return set_login_cookie(RedirectResponse("/", status_code=303), uname)
+
+
+@app.get("/auth/google")
+def auth_google(request: Request):
+    if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
+        return RedirectResponse("/login?error=Google+OAuth+not+configured+yet+(set+GOOGLE_CLIENT_ID+%26+GOOGLE_CLIENT_SECRET+on+Render)", status_code=303)
+    redirect_uri = str(request.base_url).rstrip("/") + "/auth/google/callback"
+    params = urlencode({
+        "client_id": GOOGLE_CLIENT_ID,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": "openid email profile",
+        "prompt": "select_account",
+    })
+    return RedirectResponse(f"https://accounts.google.com/o/oauth2/v2/auth?{params}", status_code=302)
+
+
+@app.get("/auth/google/callback")
+async def auth_google_callback(request: Request, code: str = ""):
+    if not code:
+        return RedirectResponse("/login?error=Google+login+cancelled", status_code=303)
+    redirect_uri = str(request.base_url).rstrip("/") + "/auth/google/callback"
+    async with httpx.AsyncClient() as client:
+        tok = await client.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "code": code,
+                "client_id": GOOGLE_CLIENT_ID,
+                "client_secret": GOOGLE_CLIENT_SECRET,
+                "redirect_uri": redirect_uri,
+                "grant_type": "authorization_code",
+            },
+        )
+        access_token = tok.json().get("access_token")
+        if not access_token:
+            return RedirectResponse("/login?error=Google+token+exchange+failed", status_code=303)
+        uinfo = await client.get(
+            "https://www.googleapis.com/oauth2/v2/userinfo",
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        data = uinfo.json()
+    email = data.get("email", "")
+    uname = data.get("name") or email.split("@")[0] or "google-user"
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO users (username, email, password_hash, provider, created_at) VALUES (?,?,?,?,?)",
+            (uname, email, "", "google", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+        )
+        conn.commit()
+    return set_login_cookie(RedirectResponse("/", status_code=303), uname)
+
+
+@app.get("/auth/github")
+def auth_github(request: Request):
+    if not GITHUB_CLIENT_ID or not GITHUB_CLIENT_SECRET:
+        return RedirectResponse("/login?error=GitHub+OAuth+not+configured+yet+(set+GITHUB_CLIENT_ID+%26+GITHUB_CLIENT_SECRET+on+Render)", status_code=303)
+    redirect_uri = str(request.base_url).rstrip("/") + "/auth/github/callback"
+    params = urlencode({
+        "client_id": GITHUB_CLIENT_ID,
+        "redirect_uri": redirect_uri,
+        "scope": "read:user user:email",
+    })
+    return RedirectResponse(f"https://github.com/login/oauth/authorize?{params}", status_code=302)
+
+
+@app.get("/auth/github/callback")
+async def auth_github_callback(code: str = ""):
+    if not code:
+        return RedirectResponse("/login?error=GitHub+login+cancelled", status_code=303)
+    async with httpx.AsyncClient() as client:
+        tok = await client.post(
+            "https://github.com/login/oauth/access_token",
+            headers={"Accept": "application/json"},
+            data={
+                "client_id": GITHUB_CLIENT_ID,
+                "client_secret": GITHUB_CLIENT_SECRET,
+                "code": code,
+            },
+        )
+        access_token = tok.json().get("access_token")
+        if not access_token:
+            return RedirectResponse("/login?error=GitHub+token+exchange+failed", status_code=303)
+        uinfo = await client.get(
+            "https://api.github.com/user",
+            headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
+        )
+        data = uinfo.json()
+    uname = data.get("login", "github-user")
+    email = data.get("email") or ""
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO users (username, email, password_hash, provider, created_at) VALUES (?,?,?,?,?)",
+            (uname, email, "", "github", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+        )
+        conn.commit()
+    return set_login_cookie(RedirectResponse("/", status_code=303), uname)
 
 
 @app.get("/logout")
@@ -449,7 +656,8 @@ echo "[+] Done! siem-agent is running and streaming live SSH & UFW logs to {serv
 
 @app.get("/", response_class=HTMLResponse)
 def dashboard(request: Request, siem_session: Optional[str] = Cookie(default=None)):
-    if not is_authenticated(siem_session):
+    user = get_current_user(siem_session)
+    if not user:
         return RedirectResponse("/login", status_code=303)
 
     server_url = str(request.base_url).rstrip("/")
@@ -474,6 +682,7 @@ def dashboard(request: Request, siem_session: Optional[str] = Cookie(default=Non
   .title {{ font-size:1.2rem; font-weight:700; color:#f8fafc; }}
   .topbar-right {{ display:flex; align-items:center; gap:10px; flex-wrap:wrap; }}
   .pill {{ background:#0f172a; border:1px solid #334155; color:#38bdf8; padding:5px 12px; border-radius:999px; font-size:0.78rem; font-weight:600; }}
+  .user-pill {{ background:#0f172a; border:1px solid #334155; color:#e2e8f0; padding:5px 11px; border-radius:999px; font-size:0.78rem; }}
   .ret-wrap {{ display:flex; align-items:center; gap:6px; font-size:0.78rem; color:#94a3b8; }}
   .ret-select {{ background:#0f172a; color:#f8fafc; border:1px solid #334155; border-radius:6px; padding:5px 8px; font-size:0.78rem; font-weight:600; }}
   .btn-logout {{ background:#1e293b; color:#f87171; border:1px solid #334155; border-radius:6px; padding:5px 12px; font-size:0.78rem; font-weight:600; text-decoration:none; }}
@@ -524,6 +733,7 @@ def dashboard(request: Request, siem_session: Optional[str] = Cookie(default=Non
         </select>
       </div>
       <div class="pill" id="live-status">● Live Auto-Refresh (5s)</div>
+      <div class="user-pill">{user}</div>
       <a class="btn-logout" href="/logout">Logout</a>
     </div>
   </div>
