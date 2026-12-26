@@ -1,3 +1,5 @@
+import csv
+import io
 import os
 import re
 import sqlite3
@@ -5,7 +7,7 @@ from datetime import datetime
 from typing import Optional
 
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel
 
 app = FastAPI(title="SIEM Live Agent & Dashboard")
@@ -47,7 +49,6 @@ def init_db():
 
 init_db()
 
-# --- Linux Regexes ---
 RE_SSH_FAIL = re.compile(
     r"^(?P<ts>(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}|[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})).*?"
     r"(?:sshd|sshd-session)\[\d+\]:\s+(?:Failed password|Invalid user).*?(?:for (?:invalid user )?(?P<user>\S+))\s+from\s+(?P<ip>\d+\.\d+\.\d+\.\d+)"
@@ -190,11 +191,65 @@ def summary():
         events = [dict(r) for r in conn.execute("SELECT * FROM events ORDER BY id DESC LIMIT 100").fetchall()]
         alerts = [dict(r) for r in conn.execute("SELECT * FROM alerts ORDER BY id DESC LIMIT 50").fetchall()]
         hosts = [r[0] for r in conn.execute("SELECT DISTINCT host FROM events").fetchall()]
+        total_events = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+
     counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
     for a in alerts:
         if a["severity"] in counts:
             counts[a["severity"]] += 1
-    return {"counts": counts, "events": events, "alerts": alerts, "hosts": hosts, "total_events": len(events)}
+
+    # Aggregate event types for chart
+    type_counts = {}
+    for e in events:
+        t = e["event_type"]
+        type_counts[t] = type_counts.get(t, 0) + 1
+
+    return {
+        "counts": counts,
+        "type_counts": type_counts,
+        "events": events,
+        "alerts": alerts,
+        "hosts": hosts,
+        "total_events": total_events,
+    }
+
+
+def _csv_response(filename: str, rows: list, fieldnames: list):
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=fieldnames)
+    writer.writeheader()
+    for r in rows:
+        writer.writerow({k: r.get(k, "") for k in fieldnames})
+    buf.seek(0)
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/export/events")
+def export_events():
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = [dict(r) for r in conn.execute("SELECT * FROM events ORDER BY id DESC").fetchall()]
+    return _csv_response(
+        "siem_events.csv",
+        rows,
+        ["id", "timestamp", "host", "source", "event_type", "username", "src_ip", "action", "details"],
+    )
+
+
+@app.get("/api/export/alerts")
+def export_alerts():
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = [dict(r) for r in conn.execute("SELECT * FROM alerts ORDER BY id DESC").fetchall()]
+    return _csv_response(
+        "siem_alerts.csv",
+        rows,
+        ["id", "timestamp", "host", "rule", "severity", "src_ip", "details"],
+    )
 
 
 @app.get("/agent.py", response_class=PlainTextResponse)
@@ -212,7 +267,7 @@ echo "[*] Installing Live Linux SIEM Agent..."
 sudo mkdir -p /opt/siem-agent
 sudo curl -fsSL "{server_url}/agent.py" -o /opt/siem-agent/agent.py
 
-cat <<EOF | sudo tee /etc/systemd/system/siem-agent.service > /dev/null
+cat <<SERVICE | sudo tee /etc/systemd/system/siem-agent.service > /dev/null
 [Unit]
 Description=Live Linux SSH & UFW SIEM Agent
 After=network.target
@@ -226,7 +281,7 @@ RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
-EOF
+SERVICE
 
 sudo systemctl daemon-reload
 sudo systemctl enable --now siem-agent
@@ -244,13 +299,16 @@ def dashboard(request: Request):
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>SIEM | Live Linux Log Analyzer</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 <style>
   body {{ margin:0; font-family: 'Inter', system-ui, sans-serif; background:#0b0f19; color:#e2e8f0; }}
   .wrap {{ max-width: 1320px; margin: 0 auto; padding: 20px; }}
-  .topbar {{ background:linear-gradient(90deg,#111827,#1e293b); border:1px solid #1f2937; border-radius:10px; padding:16px 22px; display:flex; justify-content:space-between; align-items:center; margin-bottom:18px; }}
+  .topbar {{ background:linear-gradient(90deg,#111827,#1e293b); border:1px solid #1f2937; border-radius:10px; padding:16px 22px; display:flex; justify-content:space-between; align-items:center; margin-bottom:18px; flex-wrap:wrap; gap:10px; }}
   .title {{ font-size:1.25rem; font-weight:700; color:#f8fafc; }}
   .pill {{ background:#0f172a; border:1px solid #334155; color:#38bdf8; padding:4px 12px; border-radius:999px; font-size:0.78rem; font-weight:600; }}
   .grid4 {{ display:grid; grid-template-columns:repeat(4,1fr); gap:14px; margin-bottom:18px; }}
+  .grid2 {{ display:grid; grid-template-columns:1fr 1fr; gap:14px; margin-bottom:18px; }}
+  @media (max-width: 800px) {{ .grid4, .grid2 {{ grid-template-columns:1fr; }} }}
   .kpi {{ background:#111827; border:1px solid #1f2937; border-radius:10px; padding:16px 20px; }}
   .kpi.crit {{ border-top:3px solid #ef4444; }}
   .kpi.high {{ border-top:3px solid #f97316; }}
@@ -259,9 +317,13 @@ def dashboard(request: Request):
   .kpi-label {{ font-size:0.75rem; color:#94a3b8; text-transform:uppercase; font-weight:600; }}
   .kpi-val {{ font-size:2rem; font-weight:700; font-family:monospace; margin-top:4px; }}
   .panel {{ background:#111827; border:1px solid #1f2937; border-radius:10px; padding:16px 20px; margin-bottom:18px; }}
-  .panel h3 {{ margin:0 0 12px 0; font-size:0.95rem; color:#f1f5f9; border-bottom:1px solid #1f2937; padding-bottom:8px; }}
-  .cmd-box {{ display:flex; gap:10px; align-items:center; background:#0f172a; border:1px solid #334155; border-radius:8px; padding:10px 14px; font-family:monospace; font-size:0.86rem; color:#38bdf8; }}
+  .panel-head {{ display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1f2937; padding-bottom:8px; margin-bottom:12px; }}
+  .panel-head h3 {{ margin:0; font-size:0.95rem; color:#f1f5f9; }}
+  .btn-export {{ background:#0f172a; color:#38bdf8; border:1px solid #334155; border-radius:6px; padding:5px 11px; font-size:0.78rem; font-weight:600; text-decoration:none; cursor:pointer; }}
+  .btn-export:hover {{ background:#1e293b; }}
+  .cmd-box {{ display:flex; gap:10px; align-items:center; background:#0f172a; border:1px solid #334155; border-radius:8px; padding:10px 14px; font-family:monospace; font-size:0.86rem; color:#38bdf8; overflow-x:auto; }}
   .cmd-box button {{ margin-left:auto; background:#38bdf8; color:#0b0f19; border:none; border-radius:6px; padding:6px 12px; font-weight:600; cursor:pointer; }}
+  .chart-box {{ position:relative; height:220px; width:100%; }}
   table {{ width:100%; border-collapse:collapse; font-size:0.84rem; }}
   th {{ text-align:left; color:#64748b; font-size:0.74rem; text-transform:uppercase; padding:8px; border-bottom:1px solid #1f2937; }}
   td {{ padding:8px; border-bottom:1px solid #1e293b; color:#cbd5e1; }}
@@ -277,12 +339,12 @@ def dashboard(request: Request):
 <body>
 <div class="wrap">
   <div class="topbar">
-    <div class="title">🛡️ SIEM | Live Linux SSH &amp; Firewall Analyzer</div>
+    <div class="title">SIEM | Live Linux SSH &amp; Firewall Analyzer</div>
     <div class="pill" id="live-status">● Live Auto-Refresh (5s)</div>
   </div>
 
   <div class="panel">
-    <h3>Connect Any Linux Machine (Wazuh-Style One-Line Agent)</h3>
+    <div class="panel-head"><h3>Connect Any Linux Machine (Wazuh-Style One-Line Agent)</h3></div>
     <div class="cmd-box">
       <span id="install-cmd">{install_cmd}</span>
       <button onclick="navigator.clipboard.writeText(document.getElementById('install-cmd').innerText);this.innerText='Copied!'">Copy</button>
@@ -296,20 +358,62 @@ def dashboard(request: Request):
     <div class="kpi low"><div class="kpi-label">Total Events</div><div class="kpi-val" id="k-tot">0</div></div>
   </div>
 
+  <div class="grid2">
+    <div class="panel">
+      <div class="panel-head"><h3>Event Breakdown by Type</h3></div>
+      <div class="chart-box"><canvas id="eventsChart"></canvas></div>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><h3>Alert Severity Distribution</h3></div>
+      <div class="chart-box"><canvas id="alertsChart"></canvas></div>
+    </div>
+  </div>
+
   <div class="panel">
-    <h3>Active Threat Alerts</h3>
+    <div class="panel-head">
+      <h3>Active Threat Alerts</h3>
+      <a class="btn-export" href="/api/export/alerts">⬇ Export Alerts CSV</a>
+    </div>
     <table><thead><tr><th>Time</th><th>Host</th><th>Rule</th><th>Severity</th><th>Source IP</th><th>Details</th></tr></thead>
     <tbody id="alerts-body"><tr><td colspan="6" style="color:#64748b;">Waiting for alerts...</td></tr></tbody></table>
   </div>
 
   <div class="panel">
-    <h3>Live Log Events</h3>
+    <div class="panel-head">
+      <h3>Live Log Events</h3>
+      <a class="btn-export" href="/api/export/events">⬇ Export Events CSV</a>
+    </div>
     <table><thead><tr><th>Time</th><th>Host</th><th>Source</th><th>Event</th><th>User</th><th>Source IP</th><th>Action</th></tr></thead>
     <tbody id="events-body"><tr><td colspan="7" style="color:#64748b;">Run the one-line agent command on any Linux machine to start streaming logs...</td></tr></tbody></table>
   </div>
 </div>
 
 <script>
+const eventsChart = new Chart(document.getElementById('eventsChart'), {{
+  type: 'bar',
+  data: {{ labels: [], datasets: [{{ label: 'Events', data: [], backgroundColor: '#38bdf8', borderRadius: 6 }}] }},
+  options: {{
+    responsive: true, maintainAspectRatio: false,
+    plugins: {{ legend: {{ display: false }} }},
+    scales: {{
+      x: {{ ticks: {{ color: '#94a3b8' }}, grid: {{ color: '#1f2937' }} }},
+      y: {{ beginAtZero: true, ticks: {{ color: '#94a3b8', stepSize: 1 }}, grid: {{ color: '#1f2937' }} }}
+    }}
+  }}
+}});
+
+const alertsChart = new Chart(document.getElementById('alertsChart'), {{
+  type: 'doughnut',
+  data: {{
+    labels: ['CRITICAL', 'HIGH', 'MEDIUM'],
+    datasets: [{{ data: [0, 0, 0], backgroundColor: ['#ef4444', '#f97316', '#eab308'], borderColor: '#111827', borderWidth: 2 }}]
+  }},
+  options: {{
+    responsive: true, maintainAspectRatio: false,
+    plugins: {{ legend: {{ position: 'bottom', labels: {{ color: '#cbd5e1' }} }} }}
+  }}
+}});
+
 async function refresh() {{
   try {{
     const res = await fetch('/api/summary');
@@ -318,6 +422,14 @@ async function refresh() {{
     document.getElementById('k-high').innerText = data.counts.HIGH;
     document.getElementById('k-med').innerText = data.counts.MEDIUM;
     document.getElementById('k-tot').innerText = data.total_events;
+
+    const tc = data.type_counts || {{}};
+    eventsChart.data.labels = Object.keys(tc);
+    eventsChart.data.datasets[0].data = Object.values(tc);
+    eventsChart.update();
+
+    alertsChart.data.datasets[0].data = [data.counts.CRITICAL, data.counts.HIGH, data.counts.MEDIUM];
+    alertsChart.update();
 
     const ab = document.getElementById('alerts-body');
     ab.innerHTML = data.alerts.length ? data.alerts.map(a => `
@@ -341,6 +453,7 @@ async function refresh() {{
         <td><code>${{e.src_ip}}</code></td>
         <td class="${{e.action}}">${{e.action}}</td>
       </tr>`).join('') : '<tr><td colspan="7" style="color:#64748b;">No events yet. Run the agent command above on Kali/Ubuntu.</td></tr>';
+    document.getElementById('live-status').innerText = '● Live Auto-Refresh (5s)';
   }} catch (err) {{
     document.getElementById('live-status').innerText = '● Reconnecting...';
   }}
