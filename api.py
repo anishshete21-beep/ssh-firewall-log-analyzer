@@ -1,0 +1,352 @@
+import os
+import re
+import sqlite3
+from datetime import datetime
+from typing import Optional
+
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import HTMLResponse, PlainTextResponse
+from pydantic import BaseModel
+
+app = FastAPI(title="SIEM Live Agent & Dashboard")
+
+API_KEY = os.environ.get("SIEM_API_KEY", "change-me-siem-key")
+DB_PATH = os.environ.get("SIEM_DB_PATH", "data/siem_live.db")
+
+os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+
+
+def init_db():
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT,
+                host TEXT,
+                source TEXT,
+                event_type TEXT,
+                username TEXT,
+                src_ip TEXT,
+                action TEXT,
+                details TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS alerts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT,
+                host TEXT,
+                rule TEXT,
+                severity TEXT,
+                src_ip TEXT,
+                details TEXT
+            )
+        """)
+        conn.commit()
+
+
+init_db()
+
+# --- Linux Regexes ---
+RE_SSH_FAIL = re.compile(
+    r"^(?P<ts>(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}|[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})).*?"
+    r"(?:sshd|sshd-session)\[\d+\]:\s+(?:Failed password|Invalid user).*?(?:for (?:invalid user )?(?P<user>\S+))\s+from\s+(?P<ip>\d+\.\d+\.\d+\.\d+)"
+)
+RE_SSH_OK = re.compile(
+    r"^(?P<ts>(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}|[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})).*?"
+    r"(?:sshd|sshd-session)\[\d+\]:\s+Accepted\s+\S+\s+for\s+(?P<user>\S+)\s+from\s+(?P<ip>\d+\.\d+\.\d+\.\d+)"
+)
+RE_UFW = re.compile(
+    r"^(?P<ts>(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}|[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})).*?"
+    r"\[UFW\s+(?P<action>BLOCK|ALLOW|AUDIT)\].*?SRC=(?P<ip>\d+\.\d+\.\d+\.\d+)"
+)
+
+
+def normalize_ts(raw_ts: str) -> str:
+    raw_ts = raw_ts.strip().replace("T", " ")
+    raw_ts = re.sub(r"[+-]\d{2}:?\d{2}$", "", raw_ts).strip()
+    year = datetime.now().year
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%b %d %H:%M:%S"):
+        try:
+            dt = datetime.strptime(raw_ts, fmt)
+            if dt.year == 1900:
+                dt = dt.replace(year=year)
+            return dt.strftime("%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def parse_line(host: str, source: str, line: str) -> Optional[dict]:
+    if source == "ssh":
+        m = RE_SSH_FAIL.search(line)
+        if m:
+            return {
+                "timestamp": normalize_ts(m.group("ts")),
+                "host": host,
+                "source": "Linux SSH",
+                "event_type": "SSH_FAILED",
+                "username": m.group("user"),
+                "src_ip": m.group("ip"),
+                "action": "FAIL",
+                "details": line,
+            }
+        m = RE_SSH_OK.search(line)
+        if m:
+            return {
+                "timestamp": normalize_ts(m.group("ts")),
+                "host": host,
+                "source": "Linux SSH",
+                "event_type": "SSH_ACCEPTED",
+                "username": m.group("user"),
+                "src_ip": m.group("ip"),
+                "action": "ALLOW",
+                "details": line,
+            }
+    elif source == "ufw":
+        m = RE_UFW.search(line)
+        if m:
+            act = m.group("action").upper()
+            return {
+                "timestamp": normalize_ts(m.group("ts")),
+                "host": host,
+                "source": "Linux UFW",
+                "event_type": f"UFW_{act}",
+                "username": "-",
+                "src_ip": m.group("ip"),
+                "action": "BLOCK" if act == "BLOCK" else "ALLOW",
+                "details": line,
+            }
+    return None
+
+
+def check_and_create_alert(conn, ev: dict):
+    ip = ev["src_ip"]
+    host = ev["host"]
+    ts = ev["timestamp"]
+
+    if ev["event_type"] == "SSH_FAILED":
+        cnt = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE src_ip=? AND event_type='SSH_FAILED'",
+            (ip,),
+        ).fetchone()[0]
+        if cnt >= 5 and cnt % 5 == 0:
+            conn.execute(
+                "INSERT INTO alerts (timestamp, host, rule, severity, src_ip, details) VALUES (?,?,?,?,?,?)",
+                (ts, host, "SSH Brute Force Detected", "HIGH", ip, f"{cnt} failed SSH attempts"),
+            )
+    elif ev["event_type"] == "SSH_ACCEPTED":
+        cnt = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE src_ip=? AND event_type='SSH_FAILED'",
+            (ip,),
+        ).fetchone()[0]
+        if cnt >= 3:
+            conn.execute(
+                "INSERT INTO alerts (timestamp, host, rule, severity, src_ip, details) VALUES (?,?,?,?,?,?)",
+                (ts, host, "Possible Compromised SSH Account", "CRITICAL", ip, f"Login succeeded after {cnt} failures"),
+            )
+    elif ev["event_type"] == "UFW_BLOCK":
+        cnt = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE src_ip=? AND event_type='UFW_BLOCK'",
+            (ip,),
+        ).fetchone()[0]
+        if cnt >= 5 and cnt % 5 == 0:
+            conn.execute(
+                "INSERT INTO alerts (timestamp, host, rule, severity, src_ip, details) VALUES (?,?,?,?,?,?)",
+                (ts, host, "Repeated Firewall Blocks", "MEDIUM", ip, f"{cnt} UFW blocks from {ip}"),
+            )
+
+
+class IngestPayload(BaseModel):
+    host: str
+    source: str
+    raw_line: str
+
+
+@app.post("/api/ingest")
+def ingest(payload: IngestPayload, x_api_key: Optional[str] = Header(default=None)):
+    if x_api_key != API_KEY:
+        raise HTTPException(status_code=401, detail="Invalid API key")
+
+    ev = parse_line(payload.host, payload.source.lower(), payload.raw_line)
+    if not ev:
+        return {"status": "ignored"}
+
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """INSERT INTO events (timestamp, host, source, event_type, username, src_ip, action, details)
+               VALUES (:timestamp, :host, :source, :event_type, :username, :src_ip, :action, :details)""",
+            ev,
+        )
+        check_and_create_alert(conn, ev)
+        conn.commit()
+    return {"status": "ingested", "event_type": ev["event_type"]}
+
+
+@app.get("/api/summary")
+def summary():
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        events = [dict(r) for r in conn.execute("SELECT * FROM events ORDER BY id DESC LIMIT 100").fetchall()]
+        alerts = [dict(r) for r in conn.execute("SELECT * FROM alerts ORDER BY id DESC LIMIT 50").fetchall()]
+        hosts = [r[0] for r in conn.execute("SELECT DISTINCT host FROM events").fetchall()]
+    counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
+    for a in alerts:
+        if a["severity"] in counts:
+            counts[a["severity"]] += 1
+    return {"counts": counts, "events": events, "alerts": alerts, "hosts": hosts, "total_events": len(events)}
+
+
+@app.get("/agent.py", response_class=PlainTextResponse)
+def serve_agent():
+    with open("agent.py", "r", encoding="utf-8") as f:
+        return f.read()
+
+
+@app.get("/install.sh", response_class=PlainTextResponse)
+def serve_installer(request: Request):
+    server_url = str(request.base_url).rstrip("/")
+    return f"""#!/usr/bin/env bash
+set -e
+echo "[*] Installing Live Linux SIEM Agent..."
+sudo mkdir -p /opt/siem-agent
+sudo curl -fsSL "{server_url}/agent.py" -o /opt/siem-agent/agent.py
+
+cat <<EOF | sudo tee /etc/systemd/system/siem-agent.service > /dev/null
+[Unit]
+Description=Live Linux SSH & UFW SIEM Agent
+After=network.target
+
+[Service]
+Environment="SIEM_SERVER={server_url}"
+Environment="SIEM_API_KEY={API_KEY}"
+ExecStart=/usr/bin/python3 /opt/siem-agent/agent.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now siem-agent
+echo "[+] Done! siem-agent is running and streaming live SSH & UFW logs to {server_url}"
+"""
+
+
+@app.get("/", response_class=HTMLResponse)
+def dashboard(request: Request):
+    server_url = str(request.base_url).rstrip("/")
+    install_cmd = f"curl -fsSL {server_url}/install.sh | sudo bash"
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SIEM | Live Linux Log Analyzer</title>
+<style>
+  body {{ margin:0; font-family: 'Inter', system-ui, sans-serif; background:#0b0f19; color:#e2e8f0; }}
+  .wrap {{ max-width: 1320px; margin: 0 auto; padding: 20px; }}
+  .topbar {{ background:linear-gradient(90deg,#111827,#1e293b); border:1px solid #1f2937; border-radius:10px; padding:16px 22px; display:flex; justify-content:space-between; align-items:center; margin-bottom:18px; }}
+  .title {{ font-size:1.25rem; font-weight:700; color:#f8fafc; }}
+  .pill {{ background:#0f172a; border:1px solid #334155; color:#38bdf8; padding:4px 12px; border-radius:999px; font-size:0.78rem; font-weight:600; }}
+  .grid4 {{ display:grid; grid-template-columns:repeat(4,1fr); gap:14px; margin-bottom:18px; }}
+  .kpi {{ background:#111827; border:1px solid #1f2937; border-radius:10px; padding:16px 20px; }}
+  .kpi.crit {{ border-top:3px solid #ef4444; }}
+  .kpi.high {{ border-top:3px solid #f97316; }}
+  .kpi.med  {{ border-top:3px solid #eab308; }}
+  .kpi.low  {{ border-top:3px solid #22c55e; }}
+  .kpi-label {{ font-size:0.75rem; color:#94a3b8; text-transform:uppercase; font-weight:600; }}
+  .kpi-val {{ font-size:2rem; font-weight:700; font-family:monospace; margin-top:4px; }}
+  .panel {{ background:#111827; border:1px solid #1f2937; border-radius:10px; padding:16px 20px; margin-bottom:18px; }}
+  .panel h3 {{ margin:0 0 12px 0; font-size:0.95rem; color:#f1f5f9; border-bottom:1px solid #1f2937; padding-bottom:8px; }}
+  .cmd-box {{ display:flex; gap:10px; align-items:center; background:#0f172a; border:1px solid #334155; border-radius:8px; padding:10px 14px; font-family:monospace; font-size:0.86rem; color:#38bdf8; }}
+  .cmd-box button {{ margin-left:auto; background:#38bdf8; color:#0b0f19; border:none; border-radius:6px; padding:6px 12px; font-weight:600; cursor:pointer; }}
+  table {{ width:100%; border-collapse:collapse; font-size:0.84rem; }}
+  th {{ text-align:left; color:#64748b; font-size:0.74rem; text-transform:uppercase; padding:8px; border-bottom:1px solid #1f2937; }}
+  td {{ padding:8px; border-bottom:1px solid #1e293b; color:#cbd5e1; }}
+  code {{ color:#38bdf8; background:#0f172a; padding:2px 6px; border-radius:4px; font-size:0.8rem; }}
+  .badge {{ padding:2px 8px; border-radius:999px; font-size:0.72rem; font-weight:600; }}
+  .CRITICAL {{ background:rgba(239,68,68,.18); color:#f87171; border:1px solid rgba(239,68,68,.4); }}
+  .HIGH {{ background:rgba(249,115,22,.18); color:#fb923c; border:1px solid rgba(249,115,22,.4); }}
+  .MEDIUM {{ background:rgba(234,179,8,.18); color:#facc15; border:1px solid rgba(234,179,8,.4); }}
+  .FAIL, .BLOCK {{ color:#f87171; font-weight:600; }}
+  .ALLOW {{ color:#4ade80; font-weight:600; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="title">🛡️ SIEM | Live Linux SSH &amp; Firewall Analyzer</div>
+    <div class="pill" id="live-status">● Live Auto-Refresh (5s)</div>
+  </div>
+
+  <div class="panel">
+    <h3>Connect Any Linux Machine (Wazuh-Style One-Line Agent)</h3>
+    <div class="cmd-box">
+      <span id="install-cmd">{install_cmd}</span>
+      <button onclick="navigator.clipboard.writeText(document.getElementById('install-cmd').innerText);this.innerText='Copied!'">Copy</button>
+    </div>
+  </div>
+
+  <div class="grid4">
+    <div class="kpi crit"><div class="kpi-label">Critical Alerts</div><div class="kpi-val" id="k-crit">0</div></div>
+    <div class="kpi high"><div class="kpi-label">High Alerts</div><div class="kpi-val" id="k-high">0</div></div>
+    <div class="kpi med"><div class="kpi-label">Medium Alerts</div><div class="kpi-val" id="k-med">0</div></div>
+    <div class="kpi low"><div class="kpi-label">Total Events</div><div class="kpi-val" id="k-tot">0</div></div>
+  </div>
+
+  <div class="panel">
+    <h3>Active Threat Alerts</h3>
+    <table><thead><tr><th>Time</th><th>Host</th><th>Rule</th><th>Severity</th><th>Source IP</th><th>Details</th></tr></thead>
+    <tbody id="alerts-body"><tr><td colspan="6" style="color:#64748b;">Waiting for alerts...</td></tr></tbody></table>
+  </div>
+
+  <div class="panel">
+    <h3>Live Log Events</h3>
+    <table><thead><tr><th>Time</th><th>Host</th><th>Source</th><th>Event</th><th>User</th><th>Source IP</th><th>Action</th></tr></thead>
+    <tbody id="events-body"><tr><td colspan="7" style="color:#64748b;">Run the one-line agent command on any Linux machine to start streaming logs...</td></tr></tbody></table>
+  </div>
+</div>
+
+<script>
+async function refresh() {{
+  try {{
+    const res = await fetch('/api/summary');
+    const data = await res.json();
+    document.getElementById('k-crit').innerText = data.counts.CRITICAL;
+    document.getElementById('k-high').innerText = data.counts.HIGH;
+    document.getElementById('k-med').innerText = data.counts.MEDIUM;
+    document.getElementById('k-tot').innerText = data.total_events;
+
+    const ab = document.getElementById('alerts-body');
+    ab.innerHTML = data.alerts.length ? data.alerts.map(a => `
+      <tr>
+        <td>${{a.timestamp.split(' ')[1] || a.timestamp}}</td>
+        <td><code>${{a.host}}</code></td>
+        <td>${{a.rule}}</td>
+        <td><span class="badge ${{a.severity}}">${{a.severity}}</span></td>
+        <td><code>${{a.src_ip}}</code></td>
+        <td>${{a.details}}</td>
+      </tr>`).join('') : '<tr><td colspan="6" style="color:#4ade80;">No active threat alerts.</td></tr>';
+
+    const eb = document.getElementById('events-body');
+    eb.innerHTML = data.events.length ? data.events.map(e => `
+      <tr>
+        <td>${{e.timestamp.split(' ')[1] || e.timestamp}}</td>
+        <td><code>${{e.host}}</code></td>
+        <td>${{e.source}}</td>
+        <td>${{e.event_type}}</td>
+        <td>${{e.username}}</td>
+        <td><code>${{e.src_ip}}</code></td>
+        <td class="${{e.action}}">${{e.action}}</td>
+      </tr>`).join('') : '<tr><td colspan="7" style="color:#64748b;">No events yet. Run the agent command above on Kali/Ubuntu.</td></tr>';
+  }} catch (err) {{
+    document.getElementById('live-status').innerText = '● Reconnecting...';
+  }}
+}}
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>"""
