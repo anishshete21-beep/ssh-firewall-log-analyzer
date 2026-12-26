@@ -5,6 +5,8 @@ import io
 import os
 import re
 import secrets
+import smtplib
+from email.message import EmailMessage
 import sqlite3
 from datetime import datetime, timedelta
 from typing import Optional
@@ -28,6 +30,13 @@ GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "")
 GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "")
 GITHUB_CLIENT_ID = os.environ.get("GITHUB_CLIENT_ID", "")
 GITHUB_CLIENT_SECRET = os.environ.get("GITHUB_CLIENT_SECRET", "")
+
+SMTP_HOST = os.environ.get("SMTP_HOST", "smtp.gmail.com")
+SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
+SMTP_USER = os.environ.get("SMTP_USER", "")
+SMTP_PASS = os.environ.get("SMTP_PASS", "")
+SMTP_FROM = os.environ.get("SMTP_FROM", SMTP_USER or "noreply@siem-local")
+
 
 RETENTION_OPTIONS = {
     "1h": ("1 Hour", 1),
@@ -97,6 +106,13 @@ def init_db():
                 created_at TEXT
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS otp_codes (
+                username TEXT PRIMARY KEY,
+                code TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            )
+        """)
         conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('retention', '24h')")
         # Seed default admin account if not present
         existing = conn.execute("SELECT 1 FROM users WHERE username=?", (ADMIN_USER,)).fetchone()
@@ -109,6 +125,33 @@ def init_db():
 
 
 init_db()
+
+def send_otp_email(to_email: str, code: str) -> bool:
+    if not SMTP_USER or not SMTP_PASS:
+        print(f"[OTP DEV MODE] Email OTP for {to_email}: {code}")
+        return False
+    msg = EmailMessage()
+    msg["Subject"] = f"Your SIEM Verification Code: {code}"
+    msg["From"] = SMTP_FROM
+    msg["To"] = to_email
+    msg.set_content(f"Your 6-digit SIEM login verification code is: {code}\n\nThis code expires in 10 minutes.")
+    with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as server:
+        server.starttls()
+        server.login(SMTP_USER, SMTP_PASS)
+        server.send_message(msg)
+    return True
+
+
+def create_and_send_otp(username: str, email: str) -> bool:
+    code = f"{secrets.randbelow(900000) + 100000}"
+    expires = (datetime.now() + timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S")
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+        "INSERT OR REPLACE INTO otp_codes (username, code, expires_at) VALUES (?,?,?)",
+            (username, code, expires),
+        )
+        conn.commit()
+    return send_otp_email(email, code)
 
 
 def get_retention_key() -> str:
@@ -337,9 +380,15 @@ def login_page(error: str = ""):
 def login_submit(username: str = Form(...), password: str = Form(...)):
     uname = username.strip()
     with sqlite3.connect(DB_PATH) as conn:
-        row = conn.execute("SELECT password_hash FROM users WHERE username=? AND provider='local'", (uname,)).fetchone()
+        row = conn.execute("SELECT password_hash, email FROM users WHERE username=? AND provider='local'", (uname,)).fetchone()
     if not row or not verify_password(password, row[0]):
         return RedirectResponse("/login?error=Invalid+username+or+password", status_code=303)
+    email = (row[1] or "").strip()
+    if email:
+        create_and_send_otp(uname, email)
+        resp = RedirectResponse(f"/verify-otp?user={uname}", status_code=303)
+        resp.set_cookie("siem_pending_user", uname, httponly=True, samesite="lax", max_age=600)
+        return resp
     return set_login_cookie(RedirectResponse("/", status_code=303), uname)
 
 
@@ -391,7 +440,10 @@ def signup_submit(username: str = Form(...), email: str = Form(...), password: s
             conn.commit()
     except sqlite3.IntegrityError:
         return RedirectResponse("/signup?error=Username+already+exists", status_code=303)
-    return set_login_cookie(RedirectResponse("/", status_code=303), uname)
+    create_and_send_otp(uname, email.strip())
+    resp = RedirectResponse(f"/verify-otp?user={uname}", status_code=303)
+    resp.set_cookie("siem_pending_user", uname, httponly=True, samesite="lax", max_age=600)
+    return resp
 
 
 @app.get("/auth/google")
