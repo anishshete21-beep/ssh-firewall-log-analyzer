@@ -45,7 +45,6 @@ RETENTION_OPTIONS = {
     "24h": ("24 Hours", 24),
     "3d": ("3 Days", 72),
     "30d": ("1 Month (30d)", 720),
-    "365d": ("1 Year (Max)", 8760),
 }
 
 os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
@@ -842,14 +841,16 @@ def dashboard(request: Request, siem_session: Optional[str] = Cookie(default=Non
   </div>
 
   <div class="panel">
-    <div class="panel-head">
+    <div class="panel-head" style="cursor:pointer; margin-bottom:0; border-bottom:none; padding-bottom:0;" onclick="toggleCmd()">
       <h3>Connect Any Linux Machine (One-Line Agent)</h3>
-      <button class="btn-toggle" id="toggle-cmd-btn" onclick="toggleCmd()">Hide Link</button>
+      <button class="btn-toggle" id="toggle-cmd-btn" type="button">▼ Show Link</button>
     </div>
-    <div class="cmd-box" id="cmd-box">
-      <span id="install-cmd" data-cmd="{install_cmd}">{install_cmd}</span>
-      <div class="cmd-actions">
-        <button class="btn-copy" onclick="copyCmd(this)">Copy</button>
+    <div id="cmd-collapse" style="display:none; margin-top:12px; padding-top:12px; border-top:1px solid #1f2937;">
+      <div class="cmd-box" id="cmd-box">
+        <span id="install-cmd" data-cmd="{install_cmd}">{install_cmd}</span>
+        <div class="cmd-actions">
+          <button class="btn-copy" onclick="event.stopPropagation(); copyCmd(this)">Copy</button>
+        </div>
       </div>
     </div>
   </div>
@@ -892,20 +893,13 @@ def dashboard(request: Request, siem_session: Optional[str] = Cookie(default=Non
 </div>
 
 <script>
-let cmdHidden = false;
+let cmdOpen = false;
 function toggleCmd() {{
-  const el = document.getElementById('install-cmd');
+  const box = document.getElementById('cmd-collapse');
   const btn = document.getElementById('toggle-cmd-btn');
-  cmdHidden = !cmdHidden;
-  if (cmdHidden) {{
-    el.innerText = '••••••••••••••••••••••••••••••••••••••••••••••••••';
-    el.classList.add('masked');
-    btn.innerText = 'Show Link';
-  }} else {{
-    el.innerText = el.dataset.cmd;
-    el.classList.remove('masked');
-    btn.innerText = 'Hide Link';
-  }}
+  cmdOpen = !cmdOpen;
+  box.style.display = cmdOpen ? 'block' : 'none';
+  btn.innerText = cmdOpen ? '▲ Hide Link' : '▼ Show Link';
 }}
 
 function copyCmd(btn) {{
