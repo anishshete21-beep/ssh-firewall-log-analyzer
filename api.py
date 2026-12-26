@@ -536,6 +536,73 @@ async def auth_github_callback(code: str = ""):
     return set_login_cookie(RedirectResponse("/", status_code=303), uname)
 
 
+
+@app.get("/verify-otp", response_class=HTMLResponse)
+def verify_otp_page(user: str = "", error: str = "", msg: str = "", siem_pending_user: Optional[str] = Cookie(default=None)):
+ target = siem_pending_user or user
+ if not target:
+     return RedirectResponse("/login", status_code=303)
+ err_html = f'<div class="err">{error}</div>' if error else ""
+ msg_html = f'<div style="background:rgba(34,197,94,.15);border:1px solid rgba(34,197,94,.4);color:#4ade80;padding:8px 12px;border-radius:8px;font-size:0.82rem;margin-bottom:14px;">{msg}</div>' if msg else ""
+ smtp_note = "" if (SMTP_USER and SMTP_PASS) else '<p class="sub" style="color:#facc15;">SMTP not set yet — check Render Logs for the 6-digit code.</p>'
+ return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Verify OTP | SIEM Dashboard</title>
+<style>{AUTH_CSS}</style>
+</head>
+<body>
+  <div class="card">
+ <h1>Email Verification</h1>
+ <p class="sub">Enter the 6-digit OTP sent to your email for <b>{target}</b></p>
+ {smtp_note}
+ {err_html}
+ {msg_html}
+ <form method="POST" action="/verify-otp">
+   <label for="otp">6-Digit OTP Code</label>
+   <input id="otp" name="otp" type="text" inputmode="numeric" maxlength="6" required autofocus placeholder="123456" style="letter-spacing:6px;text-align:center;font-size:1.2rem;font-family:monospace;">
+   <button class="btn-primary" type="submit">Verify &amp; Sign In</button>
+ </form>
+ <div class="switch"><a href="/resend-otp">Resend Code</a> &nbsp;·&nbsp; <a href="/login">Back to Login</a></div>
+  </div>
+</body>
+</html>"""
+
+
+@app.post("/verify-otp")
+def verify_otp_submit(otp: str = Form(...), siem_pending_user: Optional[str] = Cookie(default=None)):
+ if not siem_pending_user:
+     return RedirectResponse("/login?error=Session+expired,+please+sign+in+again", status_code=303)
+ with sqlite3.connect(DB_PATH) as conn:
+     row = conn.execute("SELECT code, expires_at FROM otp_codes WHERE username=?", (siem_pending_user,)).fetchone()
+ if not row:
+     return RedirectResponse("/verify-otp?error=No+OTP+found.+Click+Resend+Code.", status_code=303)
+ saved_code, expires_at = row
+ if datetime.now().strftime("%Y-%m-%d %H:%M:%S") > expires_at:
+     return RedirectResponse("/verify-otp?error=OTP+expired.+Click+Resend+Code.", status_code=303)
+ if not hmac.compare_digest(otp.strip(), saved_code):
+     return RedirectResponse("/verify-otp?error=Invalid+OTP+code", status_code=303)
+ with sqlite3.connect(DB_PATH) as conn:
+     conn.execute("DELETE FROM otp_codes WHERE username=?", (siem_pending_user,))
+     conn.commit()
+ resp = RedirectResponse("/", status_code=303)
+ resp.delete_cookie("siem_pending_user")
+ return set_login_cookie(resp, siem_pending_user)
+
+
+@app.get("/resend-otp")
+def resend_otp(siem_pending_user: Optional[str] = Cookie(default=None)):
+ if not siem_pending_user:
+     return RedirectResponse("/login", status_code=303)
+ with sqlite3.connect(DB_PATH) as conn:
+     row = conn.execute("SELECT email FROM users WHERE username=?", (siem_pending_user,)).fetchone()
+ if not row or not row[0]:
+     return RedirectResponse("/login?error=No+email+found+for+this+account", status_code=303)
+ create_and_send_otp(siem_pending_user, row[0])
+ return RedirectResponse("/verify-otp?msg=New+OTP+sent+to+your+email", status_code=303)
+
 @app.get("/logout")
 def logout():
     resp = RedirectResponse("/login", status_code=303)
