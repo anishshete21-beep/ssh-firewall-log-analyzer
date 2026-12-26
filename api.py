@@ -360,9 +360,6 @@ def login_page(error: str = ""):
     <h1>SIEM | Live Log Analyzer</h1>
     <p class="sub">Sign in to access your dashboard</p>
     {err_html}
-    <a class="oauth-btn" href="/auth/google">{GOOGLE_SVG} Continue with Google</a>
-    <a class="oauth-btn" href="/auth/github">{GITHUB_SVG} Continue with GitHub</a>
-    <div class="divider">or sign in with username</div>
     <form method="POST" action="/login">
       <label for="username">Username</label>
       <input id="username" name="username" type="text" required autofocus placeholder="Enter username">
@@ -408,9 +405,6 @@ def signup_page(error: str = ""):
     <h1>Create Account</h1>
     <p class="sub">Sign up for SIEM Live Log Analyzer</p>
     {err_html}
-    <a class="oauth-btn" href="/auth/google">{GOOGLE_SVG} Sign up with Google</a>
-    <a class="oauth-btn" href="/auth/github">{GITHUB_SVG} Sign up with GitHub</a>
-    <div class="divider">or create with email</div>
     <form method="POST" action="/signup">
       <label for="username">Username</label>
       <input id="username" name="username" type="text" required placeholder="Choose a username">
