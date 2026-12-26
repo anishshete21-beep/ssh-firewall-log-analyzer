@@ -380,12 +380,7 @@ def login_submit(username: str = Form(...), password: str = Form(...)):
         row = conn.execute("SELECT password_hash, email FROM users WHERE username=? AND provider='local'", (uname,)).fetchone()
     if not row or not verify_password(password, row[0]):
         return RedirectResponse("/login?error=Invalid+username+or+password", status_code=303)
-    email = (row[1] or "").strip()
-    if email:
-        create_and_send_otp(uname, email)
-        resp = RedirectResponse(f"/verify-otp?user={uname}", status_code=303)
-        resp.set_cookie("siem_pending_user", uname, httponly=True, samesite="lax", max_age=600)
-        return resp
+
     return set_login_cookie(RedirectResponse("/", status_code=303), uname)
 
 
@@ -408,8 +403,6 @@ def signup_page(error: str = ""):
     <form method="POST" action="/signup">
       <label for="username">Username</label>
       <input id="username" name="username" type="text" required placeholder="Choose a username">
-      <label for="email">Email</label>
-      <input id="email" name="email" type="email" required placeholder="you@example.com">
       <label for="password">Password</label>
       <input id="password" name="password" type="password" required minlength="6" placeholder="At least 6 characters">
       <button class="btn-primary" type="submit">Create Account</button>
@@ -421,7 +414,7 @@ def signup_page(error: str = ""):
 
 
 @app.post("/signup")
-def signup_submit(username: str = Form(...), email: str = Form(...), password: str = Form(...)):
+def signup_submit(username: str = Form(...), password: str = Form(...), email: str = Form(default="")):
     uname = username.strip()
     if len(uname) < 3 or len(password) < 6:
         return RedirectResponse("/signup?error=Username+must+be+3%2B+chars+and+password+6%2B+chars", status_code=303)
@@ -434,10 +427,7 @@ def signup_submit(username: str = Form(...), email: str = Form(...), password: s
             conn.commit()
     except sqlite3.IntegrityError:
         return RedirectResponse("/signup?error=Username+already+exists", status_code=303)
-    create_and_send_otp(uname, email.strip())
-    resp = RedirectResponse(f"/verify-otp?user={uname}", status_code=303)
-    resp.set_cookie("siem_pending_user", uname, httponly=True, samesite="lax", max_age=600)
-    return resp
+    return set_login_cookie(RedirectResponse("/", status_code=303), uname)
 
 
 @app.get("/auth/google")
